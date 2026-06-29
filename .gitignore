@@ -1,0 +1,27 @@
+# SSH credentials - NEVER commit
+ssh
+ssh.pub
+*.pem
+*.key
+
+# PlatformIO build artifacts
+.pio
+.pioenvs
+.piolibdeps
+platformio.ini.local
+
+# IDE
+.vscode/
+.idea/
+*.code-workspace
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Python (host tooling)
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
