@@ -25,3 +25,15 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
+.env/
+
+# Model binaries (large, regenerated from training)
+*.pt
+*.onnx
+*.tflite
+
+# ONNX→TF conversion output
+onnx2tf_out_mlp/
+
+# Datasets
+data/

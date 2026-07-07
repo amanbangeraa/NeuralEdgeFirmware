@@ -6,6 +6,7 @@
 #include "http_server.h"
 #include "config.h"
 #include "inference_engine.h"
+#include "model_descriptor.h"
 
 #include <Arduino.h>
 #include <LittleFS.h>
@@ -58,10 +59,14 @@ static const char DASHBOARD_HTML[] PROGMEM = R"rawhtml(
 </div>
 
 <div class="card">
-  <h2>Upload model (.tflite)</h2>
+  <h2>Upload model</h2>
+  <p style="font-size:.78rem;color:#64748b;margin-bottom:8px">
+    FPGA backend: POST a descriptor JSON (application/json) to /upload.<br>
+    TFLite backend: upload a .tflite file below.
+  </p>
   <div class="row">
     <input type="file" id="model-file" accept=".tflite">
-    <button onclick="uploadModel()">Upload</button>
+    <button onclick="uploadModel()">Upload .tflite</button>
   </div>
   <div id="upload-result" style="margin-top:10px;font-size:.82rem;color:#86efac"></div>
 </div>
@@ -91,8 +96,10 @@ async function fetchStatus() {
     const info = document.getElementById('model-info');
     if (j.model_ready) {
       dot.className = 'ready';
-      txt.textContent = 'Model ready';
-      info.textContent = j.model_info;
+      const backend = j.active_backend || '?';
+      const fpga = (j.fpga_link === true) ? ' | FPGA link: up' : '';
+      txt.textContent = 'Model ready (' + backend + ' backend)';
+      info.textContent = j.model_info + fpga;
     } else {
       dot.className = '';
       txt.textContent = 'No model loaded';
@@ -170,14 +177,16 @@ static void handle_root(AsyncWebServerRequest* req) {
 // GET /status
 // -----------------------------------------------------------
 static void handle_status(AsyncWebServerRequest* req) {
-    StaticJsonDocument<256> doc;
-    doc["ok"]          = true;
-    doc["model_ready"] = inference_engine_ready();
-    doc["model_info"]  = inference_engine_model_info();
-    doc["free_heap"]   = (int)ESP.getFreeHeap();
-    doc["uptime_s"]    = (int)(millis() / 1000);
+    StaticJsonDocument<384> doc;
+    doc["ok"]            = true;
+    doc["model_ready"]   = inference_engine_ready();
+    doc["model_info"]    = inference_engine_model_info();
+    doc["active_backend"]= inference_engine_backend_name();
+    doc["fpga_link"]     = inference_engine_fpga_link_ready();
+    doc["free_heap"]     = (int)ESP.getFreeHeap();
+    doc["uptime_s"]      = (int)(millis() / 1000);
 
-    char buf[256];
+    char buf[384];
     serializeJson(doc, buf);
     sendJson(req, 200, buf);
 }
@@ -188,6 +197,7 @@ static void handle_status(AsyncWebServerRequest* req) {
 static void handle_delete_model(AsyncWebServerRequest* req) {
     inference_engine_reset();
     if (LittleFS.exists(MODEL_PATH)) LittleFS.remove(MODEL_PATH);
+    descriptor_delete();
     sendJson(req, 200, R"({"ok":true,"message":"Model deleted"})");
 }
 
@@ -252,23 +262,100 @@ static void handle_upload_file(AsyncWebServerRequest* req,
     }
 }
 
+// File-scope buffer for accumulating the descriptor JSON body across
+// onRequestBody callbacks. Requests are processed sequentially on the
+// async event loop, so a single static buffer is safe.
+static char   g_descriptor_buf[DESCRIPTOR_MAX_BYTES + 1];
+static size_t g_descriptor_len = 0;
+
 static void handle_upload(AsyncWebServerRequest* req) {
-    // Response is sent inside the file handler above.
-    // This callback is called after the file handler completes;
-    // only send a fallback if we somehow missed it.
+    // JSON descriptor uploads: the body was accumulated by
+    // handle_descriptor_body (onRequestBody callback). Process it here
+    // and send the response. This is the correct ESPAsyncWebServer
+    // pattern — the final handler must send the response.
+    if (req->contentType().equalsIgnoreCase("application/json")) {
+        // Null-terminate the accumulated body.
+        g_descriptor_buf[g_descriptor_len] = '\0';
+
+        if (g_descriptor_len == 0 ||
+            g_descriptor_len > DESCRIPTOR_MAX_BYTES) {
+            sendJson(req, 400,
+                     R"({"ok":false,"message":"Descriptor size out of range"})");
+            return;
+        }
+
+        bool ok = inference_engine_save_descriptor(g_descriptor_buf,
+                                                    g_descriptor_len);
+        if (ok) {
+            StaticJsonDocument<256> doc;
+            doc["ok"]         = true;
+            doc["message"]    = "FPGA descriptor loaded";
+            doc["backend"]    = "fpga";
+            doc["model_info"] = inference_engine_model_info();
+            char buf[256];
+            serializeJson(doc, buf);
+            sendJson(req, 200, buf);
+        } else {
+            sendJson(req, 422,
+                     R"JSON({"ok":false,"message":"Invalid descriptor — check JSON schema (name, input_size, input_scale, input_zero_point, num_classes, labels)"})JSON");
+        }
+        return;
+    }
+
+    // Multipart .tflite uploads: response is sent inside the file
+    // handler above. This callback is called after the file handler
+    // completes; only send a fallback if we somehow missed it.
     if (!req->_tempFile)
         sendJson(req, 400, R"({"ok":false,"message":"No file received"})");
 }
 
 // -----------------------------------------------------------
-// POST /infer  — raw binary body (float32 or int8 matching model)
+// POST /infer  — raw binary body (float32)
+//
+// Both backends accept float32 input here:
+//   • TFLite backend: passes the raw bytes straight to the model
+//     (must match the model's input tensor dtype/shape).
+//   • FPGA backend:   interprets the body as input_size float32
+//     values, quantizes each to uint8 per the descriptor, and
+//     streams them to the FPGA. The FPGA returns a 1-byte class
+//     index only — no confidence or raw output vector.
+//
+// Same ESPAsyncWebServer lifecycle pattern as /upload: the body
+// handler accumulates chunks; the final handler (handle_infer)
+// runs inference and sends the response.
 // -----------------------------------------------------------
+
+// Max infer body: 1024 float32 values = 4096 bytes (covers MNIST 784
+// and thermal 1024-input models). Sized to fit comfortably on the
+// ESP32's heap-free static BSS.
+#define INFER_BODY_MAX_BYTES 4096
+
+static uint8_t g_infer_buf[INFER_BODY_MAX_BYTES];
+static size_t  g_infer_len = 0;
+
+// Body handler: accumulates chunks into g_infer_buf.
 static void handle_infer_body(AsyncWebServerRequest* req,
                                uint8_t* data,
                                size_t len,
                                size_t index,
                                size_t total) {
-    if (index + len < total) return;   // wait for full body
+    (void)req; (void)total;
+    if (index == 0)
+        g_infer_len = 0;
+    if (g_infer_len + len > INFER_BODY_MAX_BYTES)
+        return;  // too large; handle_infer will reject
+    memcpy(g_infer_buf + g_infer_len, data, len);
+    g_infer_len += len;
+}
+
+// Final handler: runs inference on the accumulated body and sends
+// the response.
+static void handle_infer(AsyncWebServerRequest* req) {
+    if (g_infer_len == 0 || g_infer_len > INFER_BODY_MAX_BYTES) {
+        sendJson(req, 400,
+                 R"({"ok":false,"message":"Input size out of range"})");
+        return;
+    }
 
     if (!inference_engine_ready()) {
         sendJson(req, 503,
@@ -276,18 +363,24 @@ static void handle_infer_body(AsyncWebServerRequest* req,
         return;
     }
 
-    InferenceResult r = inference_engine_run(data, len);
+    InferenceResult r = inference_engine_run(g_infer_buf, g_infer_len);
 
     StaticJsonDocument<512> doc;
     doc["ok"]         = r.ok;
     doc["latency_us"] = (int)r.latency_us;
+    doc["backend"]    = inference_engine_backend_name();
 
     if (r.ok) {
         doc["class_id"]   = r.class_id;
-        doc["confidence"] = r.confidence;
-        JsonArray arr = doc.createNestedArray("raw_outputs");
-        for (size_t i = 0; i < r.num_outputs && i < 64; i++)
-            arr.add(r.raw_outputs[i]);
+        doc["label"]      = r.label;
+        // confidence/raw_outputs are only populated by the TFLite
+        // backend; the FPGA backend returns a bare class index.
+        if (r.num_outputs > 0) {
+            doc["confidence"] = r.confidence;
+            JsonArray arr = doc.createNestedArray("raw_outputs");
+            for (size_t i = 0; i < r.num_outputs && i < 64; i++)
+                arr.add(r.raw_outputs[i]);
+        }
     } else {
         doc["message"] = r.error_msg;
     }
@@ -298,23 +391,67 @@ static void handle_infer_body(AsyncWebServerRequest* req,
 }
 
 // -----------------------------------------------------------
+// POST /upload  (descriptor JSON variant)
+//
+// When the request body is application/json, we treat it as an
+// FPGA model descriptor: parse + persist it to LittleFS and
+// activate the FPGA backend. This is the "load your model" path
+// for the FPGA accelerator (weights stay baked in the bitstream;
+// the descriptor only carries input/quantization/label metadata).
+//
+// IMPORTANT (ESPAsyncWebServer lifecycle): the response MUST be
+// sent from the final handler (handle_upload), NOT from the
+// onRequestBody callback. If onRequestBody sends a response, the
+// final handler still runs afterward; if it returns without
+// sending one, ESPAsyncWebServer emits "501 Handler did not
+// handle the request", clobbering the earlier response. So we
+// accumulate the body here and defer the response to handle_upload.
+// -----------------------------------------------------------
+
+// Called from onRequestBody for each chunk of a JSON descriptor upload.
+// Accumulates into g_descriptor_buf; the response is sent later by
+// handle_upload (the final handler).
+static void handle_descriptor_body(AsyncWebServerRequest* req,
+                                    uint8_t* data,
+                                    size_t len,
+                                    size_t index,
+                                    size_t total) {
+    (void)req; (void)total;
+    // Reset accumulator on the first chunk of a new request.
+    if (index == 0)
+        g_descriptor_len = 0;
+
+    // Bounds check: if the body exceeds our buffer, stop accumulating.
+    // handle_upload will see g_descriptor_len != total and reject.
+    if (g_descriptor_len + len > DESCRIPTOR_MAX_BYTES)
+        return;
+
+    memcpy(g_descriptor_buf + g_descriptor_len, data, len);
+    g_descriptor_len += len;
+}
+
+// -----------------------------------------------------------
 void http_server_start() {
     server.on("/",       HTTP_GET,    handle_root);
     server.on("/status", HTTP_GET,    handle_status);
     server.on("/model",  HTTP_DELETE, handle_delete_model);
 
-    // Upload endpoint: pass both the request handler and file handler
+    // Upload endpoint: pass the request handler, file (multipart) handler,
+    // AND the body handler. The body handler fires for non-multipart
+    // bodies (e.g. application/json descriptor uploads); the file handler
+    // fires for multipart .tflite uploads. The request handler (final
+    // handler) sends the response in both cases.
     server.on("/upload", HTTP_POST,
-              handle_upload,
-              handle_upload_file);
+              handle_upload,            // final handler — sends response
+              handle_upload_file,       // multipart upload handler
+              handle_descriptor_body);   // raw body handler (JSON descriptor)
 
-    // Inference endpoint: body handler
-    server.onRequestBody(
-        [](AsyncWebServerRequest* req, uint8_t* data,
-           size_t len, size_t index, size_t total) {
-            if (req->url() == "/infer" && req->method() == HTTP_POST)
-                handle_infer_body(req, data, len, index, total);
-        });
+    // Inference endpoint: same pattern as /upload — register a final
+    // handler (sends response) and a body handler (accumulates input).
+    server.on("/infer", HTTP_POST,
+              handle_infer,             // final handler — runs inference, sends response
+              nullptr,                  // no multipart upload handler
+              handle_infer_body);       // raw body handler (float32 input)
 
     // 404
     server.onNotFound([](AsyncWebServerRequest* req) {

@@ -11,6 +11,7 @@
 #include "config.h"
 #include "http_server.h"
 #include "inference_engine.h"
+#include "model_descriptor.h"
 
 // -----------------------------------------------------------
 // Wi-Fi connection helper
@@ -54,10 +55,20 @@ void setup() {
     // 2. Wi-Fi (falls back to AP if credentials missing / timeout)
     wifi_connect();
 
-    // 3. Inference engine — try to load a previously saved model
+    // 3. Inference engine — initialise all backends, then try to
+    //    restore whatever was previously saved. The FPGA descriptor
+    //    (DESCRIPTOR_PATH) takes priority; if absent we fall back to a
+    //    saved .tflite model (only when the TFLite backend is compiled in).
     inference_engine_init();
-    if (LittleFS.exists(MODEL_PATH)) {
-        Serial.printf("[INF] Restoring saved model from %s\n", MODEL_PATH);
+    if (descriptor_exists()) {
+        Serial.printf("[INF] Restoring FPGA descriptor from %s\n", DESCRIPTOR_PATH);
+        if (inference_engine_load_descriptor()) {
+            Serial.println("[INF] FPGA model ready");
+        } else {
+            Serial.println("[INF] Saved descriptor failed to load — awaiting upload");
+        }
+    } else if (LittleFS.exists(MODEL_PATH)) {
+        Serial.printf("[INF] Restoring saved TFLite model from %s\n", MODEL_PATH);
         if (inference_engine_load(MODEL_PATH)) {
             Serial.println("[INF] Model ready");
         } else {
